@@ -1,0 +1,14 @@
+# UI state and open tabs (changes constantly and breaks across mobile/desktop)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+
+# Obsidian internal cache and indexes
+.obsidian/cache
+.obsidian/graph.json
+
+# Obsidian Git plugin settings (prevents loops or credential/path conflicts)
+.obsidian/plugins/obsidian-git/data.json
+
+# iOS and Linux system files
+.DS_Store
+.Trash/
