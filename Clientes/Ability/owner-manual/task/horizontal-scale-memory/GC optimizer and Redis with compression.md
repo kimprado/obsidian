@@ -1,7 +1,10 @@
 
 - Research 
 
-
+https://share.google/aimode/zhR2qOMMGkb9D7zKL
+https://share.google/aimode/UU8jFtxOS4TAIMKqL
+https://share.google/aimode/KOj1wXNx7a9Cw1rwq
+https://share.google/aimode/8awokUYEo2I1ZK6dL
 https://share.google/aimode/FOw5V6HpLUwH7faUm
 https://share.google/aimode/wGRL5zOLt7r1CbDJt
 https://share.google/aimode/vFcnCCwyf1k6TkSvr
@@ -35,7 +38,7 @@ Para armazenar o objeto completo como String (JSON), o padrão mais direto é:
 
 go
 
-```
+```go
 type SpreadsheetConfig struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
@@ -89,7 +92,7 @@ O [Redis](https://pt.wikipedia.org/wiki/Redis) armazena bytes binários de for
 
 go
 
-```
+```go
 package cache
 
 import (
@@ -201,7 +204,7 @@ No seu manifesto do Kubernetes, adicione `GOMEMLIMIT` e ajuste o `GOGC` para
 
 yaml
 
-```
+```yaml
 env:
   # Define o teto suave de memória do Go (deixe ~20% a 25% de folga para o SO, kubelet e outros pods no node de 8GB)
   - name: GOMEMLIMIT
@@ -222,7 +225,7 @@ Para garantir que a sua API _single-instance_ não derrube o node inteiro de 8
 
 yaml
 
-```
+```yaml
 resources:
   requests:
     memory: "2Gi"
@@ -414,3 +417,643 @@ Como o seu proxy já conhece o Redis e a lista de planilhas é pequena (~350), v
 Qual escolher?
 
 Para a sua fase atual (antes da migração para o banco de dados), **mantenha o `fnv.New32a() % 20`**. Ele roda em nanossegundos sem depender de estado externo, não tem risco de _race condition_ na atribuição de rotas e o seu teto de **15 entradas no LRU** já garante que nenhum worker estoure o limite de 512 MiB de memória do pod.
+
+
+- redis set vs hset vs hmset preciso de ajuda pra decidir qual melhor estrutura pra armazenar valores. Eu estou guardando json compactado referente ao sheetID, mas preciso guardar outras informações também, referentes ao negócio e metadados das planilhas. É que eu tenho dois "esquemas" de planilha no google spreadsheets. Uma planilha global de configurações com configurações globais como url de arquivos na s3 e lista com mapeamento de todos os IDs das planilhas de dados, as quais constituem o outro "esquema" de dados e que somam as 350 que tratamos até então que ocupam a maior parte do espaço na memória do go e que serão salvos no redis compactadas.
+
+quando eu normalizo os dados e faço o relacionamento entre a planilha de configurações posso dizer que a planilha de dados ganha os metadados da global.
+
+As structs do 2 ficariam salvas nas seguintes keys(inclusive a de config só pelo código de compactação já estar na mão, mas não é obrigatório, apenas pra enterprise). Eu estava pensnado em fazer um papeamento assim:
+Global:
+fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, idE)
+
+Dados(do tenante que chamo de enterprise):
+fmt.Sprintf("%s:spreadsheets:enterprise:%s", l.config.RedisDB.Prefix, idE)
+
+Repara que o idE é o mesmo <sheetID>. Mas o ponto é que eu já estou sentindo a necessidade de consultar a ModifiedTime vinda da planilha globa, e talvez uma estrutura HSET seja melhor do que um simples SET. Talvez com o HSET eu tenha facilidade em recuperar  diretamente a struct, pois estou usando as últimas versões do redis 8.12 e redigo 1.93.
+
+Segue o meu struct da planilha de config. O campo Data do tipo  spreadsheetData está só pra representar a hierarquia, mas nem estou usando e pode sair se der trabalho recuperar do redis todos os campos menos ele já que pra fazer algumas operações como roteamento do proxy eu não preciso nem devo trazer pra heap do Go os dados dos enterprise(empreendimentos) em si.
+
+```go
+type spreadsheetConfig struct {
+	ID            model.EnterpriseID
+	spreadsheetID spreadsheetID
+	MustProcess   string
+	// Loaded        bool
+	Active        bool
+	URLFileServer string
+	BasePath      string
+	ModifiedTime  *time.Time
+	Data          spreadsheetData
+}
+```
+
+**Para o seu caso, a melhor abordagem é híbrida: use `HSET` (Hash) para os metadados (`spreadsheetConfig`) e mantenha `SET` (String comprimida) apenas para o payload pesado dos dados (`spreadsheetData`).**
+
+Isso permite que o proxy e os workers consultem ou atualizem campos isolados como `ModifiedTime` ou `Active` em microssegundos, sem precisar descomprimir e carregar na _heap_ do Go o bloco pesado do empreendimento (`enterprise`).
+
+1. Por que separar e escolher cada comando?
+
+- **`HSET` vs `HMSET`:** O comando `HMSET` foi marcado como depreciado (_deprecated_) desde o Redis 4.0. No Redis 8.12, o **`HSET`** aceita múltiplos pares de campo/valor nativamente (ex: `HSET chave campo1 valor1 campo2 valor2`).
+- **`HSET` para `config` (Metadados):** Permite ler apenas o `ModifiedTime` com `HGET` (para verificar se a planilha mudou no Drive) ou popular toda a struct leve usando `HGETALL` + `redis.ScanStruct` do pacote Redigo.
+- **`SET` para `enterprise` (Dados pesados):** Como o `spreadsheetData` gira em torno de 1 MB, sempre é substituído por inteiro e precisa de compressão (Snappy/Zstd), o `SET` binário continua sendo a opção mais eficiente.
+
+2. Organização das Chaves e Structs
+
+Mantenha a separação de chaves que você já desenhou (pois o `ModifiedTime` tem ciclo de leitura diferente do payload pesado) e ajuste as tags `redis` na sua struct de metadados para o Redigo fazer o mapeamento automático:
+
+go
+
+```go
+// Chave: %s:spreadsheets:config:%s (Hash via HSET)
+type SpreadsheetConfig struct {
+	ID            string `redis:"id"`
+	SpreadsheetID string `redis:"spreadsheet_id"`
+	MustProcess   string `redis:"must_process"`
+	Active        bool   `redis:"active"`
+	URLFileServer string `redis:"url_file_server"`
+	BasePath      string `redis:"base_path"`
+	// Salvar como Unix timestamp (int64) ou string RFC3339 facilita o ScanStruct no Redigo
+	ModifiedTime  int64  `redis:"modified_time"` 
+}
+
+// Chave: %s:spreadsheets:enterprise:%s (String binária comprimida via SET)
+// Armazena apenas o payload do spreadsheetData serializado + Snappy
+```
+
+Use o código com cuidado.
+
+_(Nota: o campo `Data` sai da `SpreadsheetConfig` para evitar que alguém carregue os 10 MB de heap acidentalmente ao ler metadados)._
+
+3. Como usar com Redigo 1.93
+
+O Redigo possui helpers prontos (`redis.Args{}.AddFlat()` e `redis.ScanStruct()`) que evitam escrever cada campo manualmente:
+
+Gravando os metadados (`HSET`)
+
+go
+
+```go
+func SaveSpreadsheetConfig(conn redis.Conn, prefix string, cfg SpreadsheetConfig) error {
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", prefix, cfg.ID)
+	
+	// AddFlat expande automaticamente os campos da struct com base nas tags `redis:"..."`
+	args := redis.Args{}.Add(key).AddFlat(cfg)
+	_, err := conn.Do("HSET", args...)
+	return err
+}
+```
+
+Use o código com cuidado.
+
+Lendo apenas o `ModifiedTime` (Ideal para o Proxy/Sync)
+
+go
+
+```go
+func GetModifiedTime(conn redis.Conn, prefix, id string) (int64, error) {
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", prefix, id)
+	return redis.Int64(conn.Do("HGET", key, "modified_time"))
+}
+```
+
+Use o código com cuidado.
+
+Lendo a struct inteira de metadados (`HGETALL`)
+
+go
+
+```go
+func GetSpreadsheetConfig(conn redis.Conn, prefix, id string) (SpreadsheetConfig, error) {
+	var cfg SpreadsheetConfig
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", prefix, id)
+
+	values, err := redis.Values(conn.Do("HGETALL", key))
+	if err != nil {
+		return cfg, err
+	}
+	if len(values) == 0 {
+		return cfg, redis.ErrNil
+	}
+
+	err = redis.ScanStruct(values, &cfg)
+	return cfg, err
+}
+```
+
+Use o código com cuidado.
+
+Comparativo Resumido
+
+|Estrutura / Comando|Chave|Uso Ideal no seu Fluxo|Custo de Rede / Heap|
+|---|---|---|---|
+|**`HSET` / `HGET` / `HGETALL`**||Proxy checar `Active`/`ModifiedTime` e workers lerem URLs S3.|Baixíssimo (apenas alguns bytes).|
+|**`SET` / `GET` (Comprimido)**||Worker carregar o `spreadsheetData` no cache LRU de 15 itens.|~120 KB na rede; ~7–10 MB na heap apenas no worker responsável.|
+
+Se quiser ajustar mais algum detalhe dessa modelagem, me diga:
+
+- Se você precisa **listar todas as configurações ativas** de uma vez no proxy (ex: via índice em `Set`/`ZSet` ou `SCAN`)
+- Como você prefere representar o **`ModifiedTime`** (Unix timestamp `int64` ou string ISO/RFC3339) para facilitar comparações com a API do Google Drive
+
+
+- Prefiro representar ModifiedTime como string RFC3339(time.RFC3339).
+
+preciso listar todas as configurações ativas de uma vez no proxy.
+
+Pra fazer a listagem veja como ficou minha implementação equivalente ao `GetSpreadsheetConfig` e faça a listagem de acordo, pegando a conexão do recebedor `l *SpreadSheetsLoaderImpl`.
+
+```go
+func (l *SpreadSheetsLoaderImpl) GetSpreadsheetConfigDB(idE spreadsheetID) (s *spreadsheetConfigDB, err error) {
+	var cfg SpreadsheetConfigRedis
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, idE.String())
+
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	values, err := redigo.Values(con.Do("HGETALL", key))
+	if err != nil {
+		return
+	}
+	if len(values) == 0 {
+
+		return
+	}
+
+	err = redigo.ScanStruct(values, &cfg)
+	s = &spreadsheetConfigDB{}
+	s.fromRedis(&cfg)
+	return
+}```
+
+**Para listar todas as configurações ativas de uma vez no proxy sem bloquear o Redis (evitando `KEYS` ou dezenas de** ==**`SCAN` repetidos), use um índice em `SET` contendo os IDs ativos (`%s:spreadsheets:config:active`) combinado com Pipelining (`Send`/`Flush`/`Receive`) do Redigo.**==
+
+1. Ajuste na Struct e Manutenção do Índice Ativo
+
+Com `ModifiedTime` em `string` (RFC3339), o `redigo.ScanStruct` mapeia o valor diretamente sem conversões extras.
+
+Ao salvar ou atualizar uma configuração, mantenha o índice de ativos atualizado na mesma conexão usando `SADD` ou `SREM`:
+
+go
+
+```
+type SpreadsheetConfigRedis struct {
+	ID            string `redis:"id"`
+	SpreadsheetID string `redis:"spreadsheet_id"`
+	MustProcess   string `redis:"must_process"`
+	Active        bool   `redis:"active"`
+	URLFileServer string `redis:"url_file_server"`
+	BasePath      string `redis:"base_path"`
+	ModifiedTime  string `redis:"modified_time"` // Formato time.RFC3339
+}
+
+func (l *SpreadSheetsLoaderImpl) SaveSpreadsheetConfigDB(cfg SpreadsheetConfigRedis) error {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, cfg.ID)
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	// Pipeline para gravar o Hash e atualizar o Set de ativos em um único round-trip
+	con.Send("HSET", redigo.Args{}.Add(key).AddFlat(cfg)...)
+	if cfg.Active {
+		con.Send("SADD", activeIndexKey, cfg.ID)
+	} else {
+		con.Send("SREM", activeIndexKey, cfg.ID)
+	}
+
+	return con.Flush()
+}
+```
+
+Use o código com cuidado.
+
+2. Listagem de Todas as Configurações Ativas (`ListActiveSpreadsheetConfigsDB`)
+
+Usando o índice `SMEMBERS` + **Pipelining**, você busca as ~350 configurações em **apenas 2 round-trips de rede** (levando menos de 1–2 ms no total):
+
+go
+
+```
+func (l *SpreadSheetsLoaderImpl) ListActiveSpreadsheetConfigsDB() ([]*spreadsheetConfigDB, error) {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	// 1. Busca todos os IDs ativos do índice (O(N), instantâneo para ~350 itens)
+	activeIDs, err := redigo.Strings(con.Do("SMEMBERS", activeIndexKey))
+	if err != nil {
+		return nil, err
+	}
+	if len(activeIDs) == 0 {
+		return nil, nil
+	}
+
+	// 2. Enfileira todos os HGETALL em pipeline (1 único envio de rede)
+	for _, id := range activeIDs {
+		key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, id)
+		if err := con.Send("HGETALL", key); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := con.Flush(); err != nil {
+		return nil, err
+	}
+
+	// 3. Lê todas as respostas do buffer
+	configs := make([]*spreadsheetConfigDB, 0, len(activeIDs))
+	for range activeIDs {
+		values, err := redigo.Values(con.Receive())
+		if err != nil {
+			return nil, err
+		}
+		// Ignora caso algum ID do índice tenha expirado ou sido removido manualmente
+		if len(values) == 0 {
+			continue
+		}
+
+		var cfg SpreadsheetConfigRedis
+		if err := redigo.ScanStruct(values, &cfg); err != nil {
+			return nil, err
+		}
+
+		s := &spreadsheetConfigDB{}
+		s.fromRedis(&cfg)
+		configs = append(configs, s)
+	}
+
+	return configs, nil
+}
+```
+
+Use o código com cuidado.
+
+3. Detalhe no `GetSpreadsheetConfigDB` atual
+
+No seu código atual, se a chave não existir (`len(values) == 0`), a função retorna `(nil, nil)`. Caso o chamador espere distinguir "não encontrado" de sucesso vazio, vale retornar `redigo.ErrNil`:
+
+go
+
+```
+	if len(values) == 0 {
+		return nil, redigo.ErrNil
+	}
+```
+
+Use o código com cuidado.
+
+Se quiser ajustar mais algum comportamento nessa camada de repositório, me informe:
+
+- Se existe risco de alguma chave de configuração ser **excluída manualmente** no Redis sem passar pelo `SaveSpreadsheetConfigDB` (para adicionarmos limpeza automática de IDs órfãos no `SREM`)
+- Se você precisa **ordenar** essa lista (ex: por `ModifiedTime`) já na leitura do proxy
+
+
+- leve  em conta que a struct SpreadsheetConfigRedis possui o atributo Loaded        bool   `redis:"loaded"`
+
+**Com a inclusão de `Loaded bool` na `SpreadsheetConfigRedis`, o `redigo.Args{}.AddFlat(cfg)` e o `redigo.ScanStruct()` continuam funcionando automaticamente sem exigir nenhuma mudança na lógica de leitura ou gravação.**
+
+Você também ganha a vantagem de poder consultar ou atualizar apenas o status de carregamento (`HGET` / `HSET` no campo `"loaded"`) no Redis sem tocar nos outros metadados ou na planilha pesada.
+
+1. Struct e Operações Atualizadas (`SpreadSheetsLoaderImpl`)
+
+go
+
+```go
+type SpreadsheetConfigRedis struct {
+	ID            string `redis:"id"`
+	SpreadsheetID string `redis:"spreadsheet_id"`
+	MustProcess   string `redis:"must_process"`
+	Loaded        bool   `redis:"loaded"`
+	Active        bool   `redis:"active"`
+	URLFileServer string `redis:"url_file_server"`
+	BasePath      string `redis:"base_path"`
+	ModifiedTime  string `redis:"modified_time"` // Formato time.RFC3339
+}
+
+// SaveSpreadsheetConfigDB grava os metadados e mantém o índice de ativos sincronizado
+func (l *SpreadSheetsLoaderImpl) SaveSpreadsheetConfigDB(cfg SpreadsheetConfigRedis) error {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, cfg.ID)
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	// AddFlat mapeia automaticamente o campo Loaded para "loaded" ("1" ou "0" no Redis)
+	if err := con.Send("HSET", redigo.Args{}.Add(key).AddFlat(cfg)...); err != nil {
+		return err
+	}
+
+	if cfg.Active {
+		if err := con.Send("SADD", activeIndexKey, cfg.ID); err != nil {
+			return err
+		}
+	} else {
+		if err := con.Send("SREM", activeIndexKey, cfg.ID); err != nil {
+			return err
+		}
+	}
+
+	if err := con.Flush(); err != nil {
+		return err
+	}
+
+	// Consome os replies do pipeline antes de devolver a conexão ao pool
+	for range 2 {
+		if _, err := con.Receive(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ListActiveSpreadsheetConfigsDB busca todas as configs ativas (incluindo o campo Loaded) via pipeline
+func (l *SpreadSheetsLoaderImpl) ListActiveSpreadsheetConfigsDB() ([]*spreadsheetConfigDB, error) {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	activeIDs, err := redigo.Strings(con.Do("SMEMBERS", activeIndexKey))
+	if err != nil {
+		return nil, err
+	}
+	if len(activeIDs) == 0 {
+		return nil, nil
+	}
+
+	for _, id := range activeIDs {
+		key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, id)
+		if err := con.Send("HGETALL", key); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := con.Flush(); err != nil {
+		return nil, err
+	}
+
+	configs := make([]*spreadsheetConfigDB, 0, len(activeIDs))
+	for range activeIDs {
+		values, err := redigo.Values(con.Receive())
+		if err != nil {
+			return nil, err
+		}
+		if len(values) == 0 {
+			continue
+		}
+
+		var cfg SpreadsheetConfigRedis
+		if err := redigo.ScanStruct(values, &cfg); err != nil {
+			return nil, err
+		}
+
+		s := &spreadsheetConfigDB{}
+		s.fromRedis(&cfg)
+		configs = append(configs, s)
+	}
+
+	return configs, nil
+}
+```
+
+Use o código com cuidado.
+
+2. Helper Atômico para Atualizar Apenas `Loaded`
+
+Como você usa `HSET`, se algum worker terminar de salvar o payload comprimido em e quiser apenas marcar `Loaded = true` sem precisar ler e reescrever a struct inteira:
+
+go
+
+```go
+func (l *SpreadSheetsLoaderImpl) SetSpreadsheetLoadedDB(idE spreadsheetID, loaded bool) error {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, idE.String())
+	_, err := con.Do("HSET", key, "loaded", loaded)
+	return err
+}
+```
+
+Use o código com cuidado.
+
+_(Nota: No `SaveSpreadsheetConfigDB` acima, adicionei o loop de `con.Receive()` após o `con.Flush()` — no Redigo, consumir os retornos antes do `defer con.Close()` garante que a conexão volte limpa para o pool sem respostas pendentes no buffer)._
+
+Se quiser ajustar mais algum comportamento nessa camada, me informe:
+
+- Se o proxy deve **filtrar apenas configs onde `Loaded == true`** antes de rotear requisições aos workers
+- Se algum processo externo pode **apagar chaves diretamente** no Redis (para adicionarmos limpeza automática de IDs órfãos do índice `active`)
+
+
+- Eu gostei da sugestão de usar um indice de ativos em  %s:spreadsheets:config:active, mas gostaria de fazer um modificação importante. Eu gostaria que %s:spreadsheets:config:active contivessão não apenas o sheetId mas que fosse respeitasse a ordenação por um atributo de row que eu informo e é um inteiro. Esse row é o número da linha na planilha do google spreadsheet. Isso vai me permitir ter a opção(flexibilidade) de fazer o roteamento e distribuição precisa para os workers no proxy caso eu queira. Mas acho que não vou precisar mais dessa implementação proxy por enquanto pois o "monolito" atual recebendo os ajustes de ev var pro GC e todas as melhorias que eu iria fazer pros workers já vai ser suficiente pra baixar bem a memória e eu não vou ter que lidar no momento com invalidação de cache async. Mas vamos manter em mento a arquitetura com proxy + traefik + workers que já vinhamos considerando e assuma como verdade, mas saiba que possivelmente as estratégias vão ser aplicadas no monolito mesmo. Ao mesmo tempo, caso decida mover pra arquitetura distribuída com workers mesmo já vai estar tudo muito bem encaminhado.
+
+**Para manter o índice ordenado pelo número da linha (`row`) da planilha do Google Sheets, troque a estrutura do índice de `SET` para `ZSET` (Sorted Set), usando o número da linha como `score` e o `ID` como membro.**
+
+Isso atende perfeitamente aos dois cenários: no monolito atual, você já recebe a lista ordenada exatamente como está na planilha global; e, caso ative a arquitetura distribuída com proxy + Traefik + 20 workers no futuro, você consegue usar a posição ordinal ou a faixa de linhas para distribuir a carga de forma determinística e equilibrada.
+
+1. Como funciona o `ZSET` no seu modelo
+
+- **Chave do índice:** `%s:spreadsheets:config:active` (continua a mesma, mas agora do tipo Sorted Set).
+- **Score:** O atributo `Row` (`int`) vindo da planilha de configuração global.
+- **Membro:** O `cfg.ID` (`sheetID`).
+- **Comandos:**
+    - para adicionar ou atualizar a posição na fila.
+    - para remover se `Active == false`.
+    - para listar todos os IDs já ordenados de forma crescente pelo número da linha.
+
+2. Implementação Atualizada (`SpreadSheetsLoaderImpl`)
+
+Adicionei o campo `Row int` na `SpreadsheetConfigRedis` para persistir o metadado no Hash e alimentar o score do `ZSET`:
+
+go
+
+```go
+type SpreadsheetConfigRedis struct {
+	ID            string `redis:"id"`
+	SpreadsheetID string `redis:"spreadsheet_id"`
+	Row           int    `redis:"row"`
+	MustProcess   string `redis:"must_process"`
+	Loaded        bool   `redis:"loaded"`
+	Active        bool   `redis:"active"`
+	URLFileServer string `redis:"url_file_server"`
+	BasePath      string `redis:"base_path"`
+	ModifiedTime  string `redis:"modified_time"` // Formato time.RFC3339
+}
+
+// SaveSpreadsheetConfigDB grava os metadados e mantém o ZSET ordenado por Row
+func (l *SpreadSheetsLoaderImpl) SaveSpreadsheetConfigDB(cfg SpreadsheetConfigRedis) error {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, cfg.ID)
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	if err := con.Send("HSET", redigo.Args{}.Add(key).AddFlat(cfg)...); err != nil {
+		return err
+	}
+
+	if cfg.Active {
+		// Usa cfg.Row como score para manter a ordenação exata da planilha global
+		if err := con.Send("ZADD", activeIndexKey, cfg.Row, cfg.ID); err != nil {
+			return err
+		}
+	} else {
+		if err := con.Send("ZREM", activeIndexKey, cfg.ID); err != nil {
+			return err
+		}
+	}
+
+	if err := con.Flush(); err != nil {
+		return err
+	}
+
+	for range 2 {
+		if _, err := con.Receive(); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// ListActiveSpreadsheetConfigsDB retorna as configs ativas já ordenadas pelo atributo Row
+func (l *SpreadSheetsLoaderImpl) ListActiveSpreadsheetConfigsDB() ([]*spreadsheetConfigDB, error) {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	activeIndexKey := fmt.Sprintf("%s:spreadsheets:config:active", l.config.RedisDB.Prefix)
+
+	// ZRANGE 0 -1 retorna todos os IDs ordenados pelo score (Row) em O(log(N) + M)
+	activeIDs, err := redigo.Strings(con.Do("ZRANGE", activeIndexKey, 0, -1))
+	if err != nil {
+		return nil, err
+	}
+	if len(activeIDs) == 0 {
+		return nil, nil
+	}
+
+	// Enfileira os HGETALL seguindo exatamente a ordem retornada pelo ZRANGE
+	for _, id := range activeIDs {
+		key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, id)
+		if err := con.Send("HGETALL", key); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := con.Flush(); err != nil {
+		return nil, err
+	}
+
+	configs := make([]*spreadsheetConfigDB, 0, len(activeIDs))
+	for range activeIDs {
+		values, err := redigo.Values(con.Receive())
+		if err != nil {
+			return nil, err
+		}
+		if len(values) == 0 {
+			continue
+		}
+
+		var cfg SpreadsheetConfigRedis
+		if err := redigo.ScanStruct(values, &cfg); err != nil {
+			return nil, err
+		}
+
+		s := &spreadsheetConfigDB{}
+		s.fromRedis(&cfg)
+		configs = append(configs, s)
+	}
+
+	return configs, nil
+}
+```
+
+Use o código com cuidado.
+
+3. Como isso prepara o terreno para o futuro (e ajuda no monolito hoje)
+
+- **No Monolito (hoje):** Você elimina o problema de invalidação distribuída, reduz a RAM com `GOMEMLIMIT` + `GOGC` + Redis comprimido + LRU local, e já garante que qualquer exibição, processamento em lote ou rotina de sincronização siga a ordem natural da planilha global (`Row`).
+- **Nos 20 Workers + Proxy (futuro):** Caso decida escalar horizontalmente depois, o proxy poderá consultar a posição exata do item no índice com (que retorna o índice `0..349` em `O(log N)`) e aplicar `rank % 20` — garantindo distribuição perfeitamente uniforme (**17 ou 18 planilhas exatas por worker**) sem depender de hash estatístico.
+
+Se você quiser migrar dados já existentes antes de rodar essa versão, lembre-se que o Redis não permite converter um `SET` existente em `ZSET` automaticamente (o comando `ZADD` retorna `WRONGTYPE` se a chave antiga ainda existir).
+
+Posso te ajudar a ajustar:
+
+Os **parâmetros do cache LRU** (`maxEntries` e `TTL`) dimensionados especificamente para o **monolito** (já que ele atenderá todas as 350 planilhas em um único pod)Uma rotina de **limpeza/migração segura** da chave `:active`
+
+- Se eu quiser que %s:spreadsheets:config:active guarde além do id da planilha uma outra informação int64 pra representar o size (tamanho em bytes) da planilha de dados enterprise. Essa info seria adicionada em outro momento aleatório depois, quando eu estivesse processando as planilhas de dados enterprise. Teria como salvar uma strict completa em formato json ou teria alguma outra sugestão ?
+
+**Não salve um JSON como membro do `ZSET` se o campo `Size` será atualizado depois.**
+
+No Redis, o membro de um Sorted Set (`ZSET`) faz parte da **identidade** da entrada. Se você salvar `{"id":"abc","size":0}` inicialmente e depois tentar atualizar para `{"id":"abc","size":1048576}`, o Redis não vai atualizar o registro existente — ele vai criar um **membro duplicado** para a mesma planilha (a menos que você faça um `ZREM` do JSON antigo + `ZADD` do novo, o que exige saber o tamanho anterior para conseguir remover).
+
+A melhor abordagem: Mantenha o `ZSET` limpo e salve o `Size` no Hash (`config`)
+
+Como você já faz o pipeline de `HGETALL` para cada item retornado pelo `ZRANGE`, a maneira mais limpa, segura e atômica é:
+
+1. **`%s:spreadsheets:config:active` (ZSET):** Continua guardando **apenas o `ID` (membro) e o `Row` (score)**. Nunca duplica e nunca precisa ser reescrito quando o tamanho muda.
+2. **(Hash):** Recebe um novo campo `Size int64` (`redis:"size"`).
+
+Quando o processamento da planilha _enterprise_ terminar (em qualquer momento assíncrono ou aleatório), você atualiza apenas esse campo no Hash com um simples `HSET`:
+
+go
+
+```go
+type SpreadsheetConfigRedis struct {
+	ID            string `redis:"id"`
+	SpreadsheetID string `redis:"spreadsheet_id"`
+	Row           int    `redis:"row"`
+	Size          int64  `redis:"size"` // Tamanho em bytes da planilha enterprise
+	MustProcess   string `redis:"must_process"`
+	Loaded        bool   `redis:"loaded"`
+	Active        bool   `redis:"active"`
+	URLFileServer string `redis:"url_file_server"`
+	BasePath      string `redis:"base_path"`
+	ModifiedTime  string `redis:"modified_time"` // Formato time.RFC3339
+}
+```
+
+Use o código com cuidado.
+
+Como atualizar `Size` (e `Loaded`) ao salvar os dados Enterprise
+
+Quando você processar e comprimir o `spreadsheetData`, atualize o status e o tamanho no Hash de configuração em um único round-trip:
+
+go
+
+```go
+func (l *SpreadSheetsLoaderImpl) UpdateEnterpriseStatsDB(idE spreadsheetID, sizeBytes int64, loaded bool) error {
+	con := l.redisClient.Get()
+	defer con.Close()
+
+	key := fmt.Sprintf("%s:spreadsheets:config:%s", l.config.RedisDB.Prefix, idE.String())
+
+	// Atualiza apenas size e loaded no Hash, sem mexer no Row ou no ZSET :active
+	_, err := con.Do("HSET", key, "size", sizeBytes, "loaded", loaded)
+	return err
+}
+```
+
+Use o código com cuidado.
+
+E se você quiser consultar apenas `(ID, Row, Size)` sem ler o Hash inteiro?
+
+Se em algum momento do roteamento/balanceamento futuro você quiser listar apenas os IDs ordenados por `Row` com seus respectivos tamanhos (para distribuir planilhas por peso em bytes entre workers, por exemplo), você pode usar **`HMGET`** no lugar de `HGETALL` no mesmo pipeline do `ListActiveSpreadsheetConfigsDB`:
+
+go
+
+```go
+// Busca apenas o campo "size" de cada ID retornado pelo ZRANGE
+con.Send("HMGET", key, "size")
+```
+
+Use o código com cuidado.
+
+Isso evita trafegar strings como `URLFileServer` ou `ModifiedTime` quando você só precisa calcular o peso de memória de cada planilha.
+
+Se quiser ajustar o tipo de dado ou métrica do `Size`, me diga:
+
+- Se você prefere salvar o tamanho **descomprimido** (para estimar exatamente quanto vai ocupar na heap do Go) ou **comprimido** (tamanho real no Redis)
+- Se quer que eu ajuste o `ListActiveSpreadsheetConfigsDB` para incluir um método leve focado apenas em **ID + Row + Size** para planejamento de carga
