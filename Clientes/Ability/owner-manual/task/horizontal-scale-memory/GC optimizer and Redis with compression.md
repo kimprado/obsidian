@@ -583,7 +583,9 @@ func (l *SpreadSheetsLoaderImpl) GetSpreadsheetConfigDB(idE spreadsheetID) (s *s
 	s = &spreadsheetConfigDB{}
 	s.fromRedis(&cfg)
 	return
-}```
+}
+```
+
 
 **Para listar todas as configurações ativas de uma vez no proxy sem bloquear o Redis (evitando `KEYS` ou dezenas de** ==**`SCAN` repetidos), use um índice em `SET` contendo os IDs ativos (`%s:spreadsheets:config:active`) combinado com Pipelining (`Send`/`Flush`/`Receive`) do Redigo.**==
 
@@ -595,7 +597,7 @@ Ao salvar ou atualizar uma configuração, mantenha o índice de ativos atualiza
 
 go
 
-```
+```go
 type SpreadsheetConfigRedis struct {
 	ID            string `redis:"id"`
 	SpreadsheetID string `redis:"spreadsheet_id"`
@@ -633,7 +635,7 @@ Usando o índice `SMEMBERS` + **Pipelining**, você busca as ~350 configuraçõe
 
 go
 
-```
+```go
 func (l *SpreadSheetsLoaderImpl) ListActiveSpreadsheetConfigsDB() ([]*spreadsheetConfigDB, error) {
 	con := l.redisClient.Get()
 	defer con.Close()
@@ -695,7 +697,7 @@ No seu código atual, se a chave não existir (`len(values) == 0`), a função r
 
 go
 
-```
+```go
 	if len(values) == 0 {
 		return nil, redigo.ErrNil
 	}
@@ -846,6 +848,7 @@ Se quiser ajustar mais algum comportamento nessa camada, me informe:
 - Se o proxy deve **filtrar apenas configs onde `Loaded == true`** antes de rotear requisições aos workers
 - Se algum processo externo pode **apagar chaves diretamente** no Redis (para adicionarmos limpeza automática de IDs órfãos do índice `active`)
 
+Q:
 
 - Eu gostei da sugestão de usar um indice de ativos em  %s:spreadsheets:config:active, mas gostaria de fazer um modificação importante. Eu gostaria que %s:spreadsheets:config:active contivessão não apenas o sheetId mas que fosse respeitasse a ordenação por um atributo de row que eu informo e é um inteiro. Esse row é o número da linha na planilha do google spreadsheet. Isso vai me permitir ter a opção(flexibilidade) de fazer o roteamento e distribuição precisa para os workers no proxy caso eu queira. Mas acho que não vou precisar mais dessa implementação proxy por enquanto pois o "monolito" atual recebendo os ajustes de ev var pro GC e todas as melhorias que eu iria fazer pros workers já vai ser suficiente pra baixar bem a memória e eu não vou ter que lidar no momento com invalidação de cache async. Mas vamos manter em mento a arquitetura com proxy + traefik + workers que já vinhamos considerando e assuma como verdade, mas saiba que possivelmente as estratégias vão ser aplicadas no monolito mesmo. Ao mesmo tempo, caso decida mover pra arquitetura distribuída com workers mesmo já vai estar tudo muito bem encaminhado.
 
