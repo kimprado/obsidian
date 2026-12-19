@@ -1,4 +1,5 @@
 
+https://share.google/aimode/dREkyocGlnvaWM1PL
 https://share.google/aimode/cumJyaTuLNx9qYNmh
 https://share.google/aimode/eWlNL5d8y9GzrdmIy
 
@@ -165,3 +166,73 @@ CMD ["nginx", "-g", "daemon off;"]
 Use o código com cuidado.
 
 Você gostaria de adicionar **headers de segurança HTTP** (como `Content-Security-Policy` compatível com Flutter Web, `X-Frame-Options` e `X-Content-Type-Options`) ou configurar um **endpoint de healthcheck** (`/healthz`) nesse mesmo `nginx.conf`?
+
+
+- Eu uso um script depois do build do flutter pra gerar um .gz de absolutamente todos meus arquivos da pasta build/web. Então neste caso eu poderia desabilitar a compressão ad-hoc e desabilitar completamente é com gzip_on off? Além disso eu não sei muito sobre a modernidade Wasm, e gostaria de saber como passar uma lista mais segura de arquivos ziped e não deixar nada de fora, tipo “nginx sirva todas os arquivos com gzip e não somente aquilo ou isso”
+
+**Sim, você pode (e deve) usar `gzip off;` com `gzip_static always;`**, e a melhor notícia é que o `gzip_static` **ignora a diretiva `gzip_types`**, servindo absolutamente qualquer arquivo que tenha um `.gz`correspondente ao lado dele.
+
+Isso significa que seus `100m` de CPU limit nunca serão usados para comprimir arquivos em tempo real.
+
+1. Como funciona `gzip off` + `gzip_static`
+
+As diretivas `gzip` (compressão dinâmica em tempo real) e `gzip_static` (entrega de arquivos `.gz` pré-existentes) pertencem a módulos independentes do Nginx:
+
+- **`gzip off;`** Desliga completamente a compressão em tempo real (_ad-hoc_), garantindo **zero gasto de CPU** com compactação durante as requisições.
+- **`gzip_static always;` (ou `on`):** Diz ao Nginx para procurar `arquivo.ext.gz` no disco antes de entregar `arquivo.ext`.
+    - A opção `always` faz o Nginx enviar o `.gz` sem precisar checar o cabeçalho `Accept-Encoding` do cliente (todo navegador moderno suporta gzip, e isso economiza ainda mais processamento). Se preferir compatibilidade estrita com clientes HTTP muito antigos que não suportam gzip, mantenha `gzip_static on;`.
+
+2. Como servir "todos os arquivos" sem depender de lista (`gzip_types`)
+
+Você não precisa se preocupar em manter uma lista gigante de MIME types atualizada (como `application/wasm`, `application/octet-stream`, `.frag`, `.json`, `.ttf`, etc.):
+
+- A diretiva `gzip_types` **só afeta o `gzip on` (compressão dinâmica)**.
+- O módulo `gzip_static` **não filtra por MIME type**. Se o navegador pedir `canvaskit.wasm` e existir `canvaskit.wasm.gz` na mesma pasta, o Nginx entrega o `.gz` automaticamente com o cabeçalho `Content-Encoding: gzip` e o `Content-Type` original do arquivo sem extensão.
+- Como seu script já gera `.gz` para absolutamente todos os arquivos da pasta `build/web`, **100% deles serão servidos comprimidos automaticamente**.
+
+3. Sobre o Wasm e arquivos do Flutter Web
+
+Nas versões atuais do Flutter Web, o build gera artefatos pesados e variados além do tradicional `.js`:
+
+- **CanvasKit / Skwasm:** `canvaskit.wasm` e `skwasm.wasm` (podem passar de 2MB a 7MB cada).
+- **Shaders e Fontes:** arquivos `.frag`, `.ttf`, `.otf`, `FontManifest.json`, `AssetManifest.bin.json`.
+- **WasmGC (compilação Wasm nativa do Dart):** gera arquivos `.wasm` e `.mjs`.
+
+Como você pré-comprime tudo no pós-build, todos esses arquivos já estarão cobertos sem risco de esquecer algum tipo MIME na configuração.
+
+Exemplo de configuração limpa no `nginx.conf`
+
+nginx
+
+```
+http {
+    include       /etc/nginx/mime.types;
+    default_type  application/octet-stream;
+    sendfile      on;
+    tcp_nopush    on;
+
+    # Desliga compressão dinâmica (zero uso de CPU para comprimir)
+    gzip off;
+
+    # Entrega qualquer arquivo .gz pré-gerado, independente do tipo MIME
+    gzip_static on;
+    gzip_vary on;
+
+    server {
+        # ... suas configurações de location e cache ...
+    }
+}
+```
+
+Use code with caution.
+
+⚠️ Único cuidado com o seu script de pós-build
+
+Certifique-se de que o seu script usa `gzip -k` (ou equivalente) para **manter os arquivos originais** ao lado dos `.gz` (ex: ter tanto `index.html` quanto `index.html.gz`). O Nginx precisa que o arquivo original exista no disco para validar a existência e resolver o `try_files` antes de entregar a versão `.gz`.
+
+Se quiser, me diga:
+
+- Se o seu script **mantém os arquivos originais** junto com os `.gz`
+- Se você também configura **cabeçalhos `Cache-Control`** no `nginx.conf`
+
+Posso revisar o bloco `server` completo para garantir que o `try_files` e o cache funcionem perfeitamente com `gzip_static`.
