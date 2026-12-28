@@ -637,7 +637,7 @@ Se quiser prosseguir agora com os demais ambientes, posso gerar os pares de arqu
 - **`valkey-db-values-dev-local.yaml`** e **`valkey-cache-values-dev-local.yaml`** (para o Kind, com 1 réplica, `standard` StorageClass e limites reduzidos)
 - **`valkey-db-values-dev.yaml` / `stg.yaml`** (para os ambientes de desenvolvimento e homologação no DOKS)
 
-
+Q:
 - Qual é o fluxo completo pra definição dessas credenciais pro Go acessar o valkey? O chart cria um secret inicial com esses valores informados pra ser subistituodo ? O que seriam essas ACL?
 usersExistingSecret: "valkey-db-secret"
  aclUsers:
